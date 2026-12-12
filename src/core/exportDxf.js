@@ -87,6 +87,15 @@ class DxfWriter {
       .pair(10, fmt(at.x)).pair(20, fmt(-at.z)).pair(30, '0')
       .pair(40, fmt(height)).pair(1, s);
   }
+  // A circular ARC (R12) on `layer`: centre {x,z}, radius r, from startDeg→endDeg measured CCW in
+  // DXF space (the same space the z-negation maps into). DXF always sweeps start→end CCW, so the
+  // caller orders the angles to pick the wanted (minor) arc. Skips a degenerate/non-finite arc.
+  arc(layer, center, r, startDeg, endDeg) {
+    if (!(r > 1e-9) || !Number.isFinite(startDeg) || !Number.isFinite(endDeg)) return this;
+    return this.pair(0, 'ARC').pair(8, layer)
+      .pair(10, fmt(center.x)).pair(20, fmt(-center.z)).pair(30, '0')
+      .pair(40, fmt(r)).pair(50, fmt(startDeg)).pair(51, fmt(endDeg));
+  }
   toString() { return this.lines.join('\n') + '\n'; }
 }
 
@@ -109,6 +118,34 @@ export function openingRect(wall, opening) {
     z: wall.a.z + dz * o + nz * s,
   });
   return [at(o0, -h), at(o1, -h), at(o1, h), at(o0, h)];
+}
+
+// Plan-drawing symbol geometry for one opening, in world {x,z} — the conventional mark that lets a
+// door read as a door and a window as a window on a 2D plan (the punched hole alone is ambiguous:
+// a door and a window look identical). REUSES the exact openingRect math (same along/across unit
+// vectors, same clamp) so the symbol can never drift from the hole it annotates. This is the SHARED
+// source of truth for the plan symbol: both the DXF export (below) and the SVG export import it, so
+// the drafter-facing CAD plan and the novice-facing picture draw the same door/window marks.
+//   • door  → the leaf drawn open 90° (hinge at the near jamb, swinging to the wall's left side)
+//             plus a quarter-circle swing arc from the open leaf tip round to the far jamb.
+//   • window → a glazing centre-line running down the middle of the opening.
+// Hinge side / swing direction aren't in the model, so a single consistent convention is used
+// (hinge at the opening's near edge, swing to the wall's left normal). Returns null for a
+// degenerate (zero-length wall or zero-width) opening, so the caller just draws the hole.
+export function openingGlyph(wall, opening) {
+  const len = wallLength(wall);
+  if (!(len > 1e-9)) return null;
+  const dx = (wall.b.x - wall.a.x) / len, dz = (wall.b.z - wall.a.z) / len;  // unit along wall
+  const nx = -dz, nz = dx;                                                    // unit across (left normal)
+  const o0 = Math.max(0, Math.min(len, opening.offset));                      // near edge, clamped
+  const o1 = Math.max(0, Math.min(len, opening.offset + opening.width));      // far edge, clamped
+  const w = o1 - o0;
+  if (!(w > 1e-6)) return null;
+  const ctr = (o) => ({ x: wall.a.x + dx * o, z: wall.a.z + dz * o });        // a wall-centreline point
+  const near = ctr(o0), far = ctr(o1);
+  if (opening.kind === 'window') return { kind: 'window', glass: [near, far] };
+  // door: hinge at the near jamb; the leaf is open perpendicular to the wall (into the +n side).
+  return { kind: 'door', hinge: near, tip: { x: near.x + nx * w, z: near.z + nz * w }, latch: far, radius: w };
 }
 
 // Export the whole project as a DXF R12 drawing. Pure: returns a string + counts/warnings and
@@ -141,13 +178,32 @@ export function exportDxf(project, opts = {}) {
       if (quad && quad.length === 4) { entities.polyline(use(LW), quad, true); wallCount++; }
     }
 
-    // Openings: a rectangle marking each hole, on the openings layer.
+    // Openings: a rectangle marking each hole PLUS its conventional plan symbol, on the openings
+    // layer — so a drafter reads a door as a door and a window as a window (the bare hole alone is
+    // ambiguous). Symbol geometry is the shared openingGlyph, the same one the SVG plan draws, so
+    // the CAD interchange and the picture can't drift.
     const wallById = new Map(walls.map((w) => [w.id, w]));
     for (const op of (Array.isArray(lvl.openings) ? lvl.openings : [])) {
       const w = wallById.get(op.wallId);
       if (!w) continue;
       const rect = openingRect(w, op);
-      if (rect.length === 4) { entities.polyline(use(LO), rect, true); openingCount++; }
+      if (rect.length !== 4) continue;
+      entities.polyline(use(LO), rect, true); openingCount++;
+      const gl = openingGlyph(w, op);
+      if (!gl) continue;                                       // degenerate opening → hole only
+      if (gl.kind === 'door') {
+        entities.line(LO, gl.hinge, gl.tip);                   // the open door leaf
+        // 90° swing arc centred on the hinge, from the open-leaf tip round to the far jamb. Both
+        // tip and latch sit at radius w from the hinge, so the arc is a true quarter circle.
+        const ang = (p) => Math.atan2(gl.hinge.z - p.z, p.x - gl.hinge.x) * 180 / Math.PI;  // DXF-space angle (z negated)
+        const norm = (a) => ((a % 360) + 360) % 360;
+        const aTip = norm(ang(gl.tip)), aLatch = norm(ang(gl.latch));
+        // DXF ARC sweeps CCW start→end; pick the ordering whose CCW span is the ≤180° (quarter) arc.
+        const [s, e] = norm(aLatch - aTip) <= 180 ? [aTip, aLatch] : [aLatch, aTip];
+        entities.arc(LO, gl.hinge, gl.radius, s, e);
+      } else {
+        entities.line(LO, gl.glass[0], gl.glass[1]);           // the glazing centre-line (a window pane)
+      }
     }
 
     // Rooms: boundary polyline + centroid label (name + area).
@@ -194,7 +250,7 @@ export function exportDxf(project, opts = {}) {
   doc.pair(0, 'EOF');
 
   const warnings = [];
-  if (openingCount) warnings.push(`${openingCount} opening(s) drawn as plan rectangles (a 2D plan marks the hole; the swing/leaf is left for the drafter)`);
+  if (openingCount) warnings.push(`${openingCount} opening(s) drawn as plan symbols (the hole plus a door leaf + 90° swing arc, or a window glazing line)`);
   if (roofCount) warnings.push(`${roofCount} roof(s) not drawn (3D shell — a 2D plan shows the walls beneath)`);
   if (furnitureCount) warnings.push(`${furnitureCount} furniture item(s) not drawn (external 3D assets)`);
 
