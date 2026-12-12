@@ -77,6 +77,24 @@ function parseDxf(text) {
       cur.text = value;
     } else if (code === '40' && cur && cur.type === 'TEXT') {
       cur.height = parseFloat(value);
+    } else if (code === '40' && cur && cur.type === 'ARC') {
+      cur.radius = parseFloat(value);
+    } else if (code === '50' && cur && cur.type === 'ARC') {
+      cur.start = parseFloat(value);
+    } else if (code === '51' && cur && cur.type === 'ARC') {
+      cur.end = parseFloat(value);
+    } else if (code === '10' && cur && cur.type === 'LINE') {
+      cur.x1 = parseFloat(value);
+    } else if (code === '20' && cur && cur.type === 'LINE') {
+      cur.y1 = parseFloat(value);
+    } else if (code === '11' && cur && cur.type === 'LINE') {
+      cur.x2 = parseFloat(value);
+    } else if (code === '21' && cur && cur.type === 'LINE') {
+      cur.y2 = parseFloat(value);
+    } else if (code === '10' && cur && cur.type === 'ARC') {
+      cur.cx = parseFloat(value);
+    } else if (code === '20' && cur && cur.type === 'ARC') {
+      cur.cy = parseFloat(value);
     }
   }
   if (sectionDepth !== 0) errors.push('unbalanced SECTION/ENDSEC');
@@ -91,6 +109,8 @@ function findVersion(pairs) {
 }
 const polys = (p, layer) => p.entities.filter((e) => e.type === 'POLYLINE' && (!layer || e.layer === layer));
 const texts = (p, layer) => p.entities.filter((e) => e.type === 'TEXT' && (!layer || e.layer === layer));
+const linesOf = (p, layer) => p.entities.filter((e) => e.type === 'LINE' && (!layer || e.layer === layer));
+const arcsOf = (p, layer) => p.entities.filter((e) => e.type === 'ARC' && (!layer || e.layer === layer));
 
 // ---- 1) well-formed document from the sample home ---------------------------------------------
 {
@@ -136,6 +156,67 @@ const texts = (p, layer) => p.entities.filter((e) => e.type === 'TEXT' && (!laye
   const op = polys(p, openLayer);
   ok(op.length === 4 && op.every((e) => e.closed && e.vertices.length === 4),
     `3b 4 closed opening rectangles (got ${op.length})`);
+}
+
+// ---- 3+) opening SYMBOLS: a door reads as a door (leaf + swing arc), a window as a window -------
+// Parity with the SVG plan (#59): the bare hole rectangle is ambiguous, so each opening now also
+// carries its conventional CAD symbol on the OPENINGS layer — a door gets an open leaf (LINE) + a
+// 90° swing arc (ARC); a window gets a glazing centre-line (LINE). openingCount stays the number of
+// holes (the rectangles), so the existing count contract is untouched.
+{
+  _resetIds();
+  const project = sampleHome();          // 2 doors (front entry + interior) + 2 windows (east + north)
+  const { dxf, counts } = exportDxf(project);
+  const p = parseDxf(dxf);
+  const openLayer = [...p.declaredLayers].find((l) => l.endsWith('-OPENINGS'));
+  ok(counts.openings === 4, `3+a openingCount still counts the 4 holes, not the symbols (got ${counts.openings})`);
+  // 2 doors → 2 swing arcs; each ARC on the openings layer, real radius, finite angles.
+  const arcs = arcsOf(p, openLayer);
+  ok(arcs.length === 2, `3+b two door swing arcs, one per door (got ${arcs.length})`);
+  ok(arcs.every((a) => a.radius > 0 && Number.isFinite(a.start) && Number.isFinite(a.end)),
+    '3+c each swing arc has a positive radius and finite start/end angles');
+  // symbol LINEs on the openings layer = 2 door leaves + 2 window glazing lines = 4.
+  const glyphLines = linesOf(p, openLayer);
+  ok(glyphLines.length === 4, `3+d 4 symbol lines (2 door leaves + 2 window glazing lines) (got ${glyphLines.length})`);
+  ok(p.errors.length === 0, `3+e document still structurally valid with symbols (${p.errors.join('; ') || 'ok'})`);
+}
+
+// ---- 3++) the door/window distinction is real: same hole, a different symbol -------------------
+{
+  const mkPlan = (kind) => {
+    _resetIds();
+    const wall = createWall({ x: 0, z: 0 }, { x: 4, z: 0 }, { thickness: 0.2 });
+    const op = createOpening(wall.id, kind, { offset: 1.5, width: 0.9 });
+    return createProject({ name: kind, levels: [createLevel({ name: 'G', walls: [wall], openings: [op] })] });
+  };
+  const door = parseDxf(exportDxf(mkPlan('door')).dxf);
+  const win = parseDxf(exportDxf(mkPlan('window')).dxf);
+  const doorOpen = [...door.declaredLayers].find((l) => l.endsWith('-OPENINGS'));
+  const winOpen = [...win.declaredLayers].find((l) => l.endsWith('-OPENINGS'));
+  ok(arcsOf(door, doorOpen).length === 1, '3++a a door draws one swing arc');
+  ok(linesOf(door, doorOpen).length === 1, '3++b a door draws one leaf line (and no glazing line)');
+  ok(arcsOf(win, winOpen).length === 0, '3++c a window draws no swing arc');
+  ok(linesOf(win, winOpen).length === 1, '3++d a window draws one glazing line');
+  // the door arc is centred on the near jamb (hinge), radius = opening width, in DXF space (z negated).
+  const arc = arcsOf(door, doorOpen)[0];
+  ok(Math.abs(arc.radius - 0.9) < 1e-6, '3++e the swing radius equals the opening width (0.9)');
+  ok(Math.abs(arc.cx - 1.5) < 1e-6 && Math.abs(arc.cy - 0) < 1e-6,
+    '3++f the swing is centred on the near jamb at the opening offset (1.5, -0 in DXF)');
+  ok(door.errors.length === 0 && win.errors.length === 0, '3++g both stay structurally valid');
+}
+
+// ---- 3+++) a degenerate (zero-width) opening draws the hole only, never a symbol ---------------
+{
+  _resetIds();
+  const wall = createWall({ x: 0, z: 0 }, { x: 4, z: 0 }, { thickness: 0.2 });
+  // width clamps to 0 at the far end → openingGlyph returns null → no leaf/arc/glazing emitted.
+  const op = createOpening(wall.id, 'door', { offset: 4, width: 0.9 });
+  const project = createProject({ levels: [createLevel({ name: 'G', walls: [wall], openings: [op] })] });
+  const p = parseDxf(exportDxf(project).dxf);
+  const openLayer = [...p.declaredLayers].find((l) => l.endsWith('-OPENINGS'));
+  ok(arcsOf(p, openLayer).length === 0 && linesOf(p, openLayer).length === 0,
+    '3+++a a zero-width opening draws no symbol (hole only)');
+  ok(p.errors.length === 0, '3+++b still valid');
 }
 
 // ---- 4) rooms: boundary polyline + a TEXT label with the area ---------------------------------
